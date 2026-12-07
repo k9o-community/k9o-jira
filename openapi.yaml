@@ -1,0 +1,251 @@
+openapi: "3.1.0"
+info:
+  title: Jira Runtime API
+  description: |
+    Runtime API of the Jira extension. The extension serves the webhook
+    ingress `POST /jira`, which records Jira deliveries in the project's own tables.
+    It makes no Jira call.
+
+    The gateway verifies the signature of each delivery before the extension sees it.
+
+    No handler is registered for the other operations in this document (`/install`,
+    `/uninstall`, `/sync/status` and `/sync/backfill`).
+  version: "1.4.3"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/jira/v1"
+    description: Jira runtime API (project-scoped, v2.5.68 URL grammar)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The deployment's API host, filled from deployment config by the Console and CLI
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: install
+    description: OAuth install/uninstall lifecycle (no handler is registered)
+  - name: webhook
+    description: Inbound webhook ingress (signature verified by the gateway)
+  - name: sync
+    description: Backfill trigger (no handler is registered)
+
+paths:
+
+  /install:
+    post:
+      operationId: install_create
+      x-k9o-method: "lifecycle.install"
+      summary: Install via Atlassian Jira OAuth
+      description: No handler is registered for this operation.
+      tags: [install]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [oauth_code, redirect_uri]
+              properties:
+                oauth_code: { type: string }
+                redirect_uri: { type: string, format: uri }
+                state: { type: string }
+      responses:
+        "200":
+          description: Installed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  installation_id: { type: string }
+                  account_id: { type: string }
+                  installed_at: { type: integer, format: int64 }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /uninstall:
+    post:
+      operationId: install_remove
+      x-k9o-method: "lifecycle.uninstall"
+      summary: Uninstall + revoke OAuth grant
+      description: No handler is registered for this operation.
+      tags: [install]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [installation_id]
+              properties:
+                installation_id: { type: string }
+      responses:
+        "200":
+          description: Uninstalled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  removed: { type: boolean }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /jira:
+    post:
+      operationId: webhook_receive
+      x-k9o-method: "webhooks.receive"
+      summary: Inbound Atlassian Jira webhook receiver
+      description: |
+        Receives Jira webhook deliveries from an Atlassian Connect app. The gateway
+        verifies the signed token (header `Authorization: JWT <token>`, HS256, signed
+        with the app's shared secret) before the extension sees a delivery; a
+        delivery with a bad or expired token never reaches the handler. The token
+        carries `exp` and a `qsh` claim over the method, path and query, and not the
+        body, so a byte-identical redelivery inside `exp` verifies again; the handler
+        is idempotent on the body hash.
+      tags: [webhook]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: |
+                Raw Atlassian Jira webhook payload (vendor-specific shape; refer to
+                Atlassian Jira webhook docs for canonical shapes per event type).
+              additionalProperties: true
+      responses:
+        "200":
+          description: Event processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  event_id: { type: string }
+                  processed: { type: boolean }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /sync/status:
+    get:
+      operationId: sync_status_get
+      x-k9o-method: "sync.status"
+      summary: Get sync state for installation
+      description: No handler is registered for this operation.
+      tags: [sync]
+      parameters:
+        - name: installationId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Sync state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncState" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /sync/backfill:
+    post:
+      operationId: sync_backfill_trigger
+      x-k9o-method: "sync.backfill"
+      summary: Trigger backfill sync for specified resource type
+      description: No handler is registered for this operation.
+      tags: [sync]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [installation_id, resource_type]
+              properties:
+                installation_id: { type: string }
+                resource_type:
+                  type: string
+                  description: |
+                    Vendor-specific resource type identifier (e.g. for Stripe:
+                    "customers" / "subscriptions" / "invoices"; for Slack:
+                    "channels" / "users"; refer to extension manifest schema.tables
+                    for the canonical list).
+                from_timestamp: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Backfill queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: { type: string }
+                  queued_at: { type: integer, format: int64 }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+components:
+  schemas:
+
+    K9oErrorEnvelope:
+      type: object
+      description: |
+        The Kilimanjaro error envelope: a `code`, a `message`, and optionally a `correlationId` and `details`.
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        correlationId: { type: string }
+        details:
+          type: object
+          additionalProperties: true
+
+    SyncState:
+      type: object
+      description: |
+        Sync state for an installation. Resource-type breakdown grounded in
+        the extension's `schema.tables` manifest declaration.
+      required: [installation_id, account_id, per_resource]
+      properties:
+        installation_id: { type: string }
+        account_id: { type: string }
+        last_sync_started_at: { type: integer, format: int64 }
+        last_sync_completed_at: { type: integer, format: int64 }
+        per_resource:
+          type: array
+          items:
+            type: object
+            required: [resource_type, last_cursor, events_consumed]
+            properties:
+              resource_type: { type: string }
+              last_cursor: { type: string, description: "Vendor-specific cursor token (opaque)" }
+              events_consumed: { type: integer }
+              last_event_at: { type: integer, format: int64 }
+              backfill_status:
+                type: string
+                enum: [idle, queued, running, completed, failed]
